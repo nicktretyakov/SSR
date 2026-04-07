@@ -12,17 +12,15 @@ use log::info;
 use anyhow::Result as AnyhowResult;
 use std::fs;
 
-// === ИМПОРТЫ ===
+// === ИМПОРТЫ ort ===
 use ort::{
     session::{Session, builder::GraphOptimizationLevel},
     value::Value,
     inputs,
 };
 use ndarray::Array2;
-use faiss::{index_factory, Index, MetricType};
-use faiss::index::SearchResult;
 
-// ====================== EMBEDDING ======================
+// ====================== EMBEDDING (без Faiss) ======================
 mod embedding {
     use super::*;
 
@@ -47,7 +45,6 @@ mod embedding {
 
         pub fn get_user_embedding(&self, user_features: &[f32]) -> AnyhowResult<Vec<f32>> {
             let input_array = Array2::from_shape_vec((1, user_features.len()), user_features.to_vec())?;
-
             let shape = input_array.shape().to_vec();
             let data = input_array.into_raw_vec();
             let input_value = Value::from_array((shape, data))?;
@@ -60,46 +57,37 @@ mod embedding {
         }
     }
 
+    // Простой индекс без Faiss
     pub struct ItemIndex {
-        index: Box<dyn Index + Send + Sync>,
-        id_map: Vec<i32>,
-        dim: usize,
+        embeddings: Vec<Vec<f32>>,
+        item_ids: Vec<i32>,
     }
 
     impl ItemIndex {
-        pub fn new(dim: usize) -> AnyhowResult<Self> {
-            let index = index_factory(dim as u32, "HNSW32", MetricType::InnerProduct)?;
-            Ok(Self {
-                index: Box::new(index),
-                id_map: Vec::new(),
-                dim,
-            })
-        }
-
-        pub fn add_items(&mut self, item_ids: &[i32], embeddings: &[Vec<f32>]) -> AnyhowResult<()> {
-            assert_eq!(item_ids.len(), embeddings.len());
-            let mut flat = Vec::with_capacity(item_ids.len() * self.dim);
-            for emb in embeddings {
-                flat.extend_from_slice(emb);
+        pub fn new() -> Self {
+            Self {
+                embeddings: Vec::new(),
+                item_ids: Vec::new(),
             }
-            self.index.add(&flat)?;
-
-            self.id_map.extend_from_slice(item_ids);
-            Ok(())
         }
 
-        pub fn search(&mut self, query_emb: &[f32], k: usize) -> AnyhowResult<Vec<i32>> {
-            let result: SearchResult = self.index.search(query_emb, k)?;
+        pub fn add_items(&mut self, item_ids: &[i32], embeddings: &[Vec<f32>]) {
+            self.item_ids.extend_from_slice(item_ids);
+            self.embeddings.extend_from_slice(embeddings);
+        }
 
-            Ok(result
-                .labels
+        pub fn search(&self, query_emb: &[f32], k: usize) -> Vec<i32> {
+            let mut scores: Vec<(f32, i32)> = self.embeddings
                 .iter()
-                .map(|&label| {
-                    // Безопасный каст Idx → usize (repr(transparent))
-                    let idx: usize = unsafe { std::mem::transmute(label) };
-                    self.id_map[idx]
+                .zip(&self.item_ids)
+                .map(|(emb, &id)| {
+                    let dot: f32 = emb.iter().zip(query_emb).map(|(a, b)| a * b).sum();
+                    (dot, id)
                 })
-                .collect())
+                .collect();
+
+            scores.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+            scores.into_iter().take(k).map(|(_, id)| id).collect()
         }
     }
 }
@@ -244,9 +232,8 @@ async fn recommendations_handler(
         };
 
         let recos = {
-            let mut index = data.item_index.write().unwrap();
+            let index = data.item_index.read().unwrap();
             index.search(&user_emb, k)
-                .map_err(|e| actix_web::error::ErrorInternalServerError(format!("{:?}", e)))?
         };
 
         data.cache.insert(user_id, recos.clone()).await;
@@ -302,7 +289,7 @@ async fn health_handler() -> Result<HttpResponse, Error> {
     Ok(HttpResponse::Ok().json(serde_json::json!({
         "status": "healthy",
         "timestamp": chrono::Utc::now().to_rfc3339(),
-        "model": "Two-Tower + ONNX + Faiss"
+        "model": "Two-Tower + ONNX"
     })))
 }
 
@@ -319,20 +306,16 @@ async fn main() -> std::io::Result<()> {
             .expect("❌ Failed to load User Tower ONNX. Run create_user_tower.py first!"),
     );
 
-    let dim = 64;
-    let mut item_index = ItemIndex::new(dim)
-        .expect("Failed to create Faiss index");
-
+    let mut item_index = ItemIndex::new();
     let item_ids: Vec<i32> = (1..=500).collect();
     let dummy_embeddings: Vec<Vec<f32>> = (0..500)
         .map(|_| {
             let mut rng = rand::thread_rng();
-            (0..dim).map(|_| rng.gen_range(-1.0..1.0)).collect()
+            (0..64).map(|_| rng.gen_range(-1.0..1.0)).collect()
         })
         .collect();
 
-    item_index.add_items(&item_ids, &dummy_embeddings)
-        .expect("Failed to add dummy items to Faiss");
+    item_index.add_items(&item_ids, &dummy_embeddings);
 
     let item_index = Arc::new(RwLock::new(item_index));
 
@@ -352,7 +335,7 @@ async fn main() -> std::io::Result<()> {
         last_update,
     });
 
-    info!("✅ Two-Tower + Faiss initialized. Server starting on 127.0.0.1:8080");
+    info!("✅ Two-Tower ready. Server starting on 127.0.0.1:8080");
 
     HttpServer::new(move || {
         let cors = Cors::default()
